@@ -160,7 +160,7 @@ function luby(i) {
 class Solver {
   constructor(W, H, rows, cols) {
     const N = W * H, L = Math.max(W, H);
-    Object.assign(this, { W, H, rows, cols, N, tlen: 0, nUnk: N, dl: 0, cqh: 0, qh: 0, qt: 0, qn: 0, msgR: null });
+    Object.assign(this, { W, H, rows, cols, N, tlen: 0, nUnk: N, damp: DAMP, dl: 0, cqh: 0, qh: 0, qt: 0, qn: 0, msgR: null });
     this.grid = new Int8Array(N);
     this.trail = new Int32Array(N);
     this.level = new Int32Array(N);
@@ -358,7 +358,7 @@ class Solver {
         for (let t = 0; t < L; t++) if (buf[t] === UNK) {
           let m = post[t] / rIn[t];
           m = m < 1e-3 ? 1e-3 : m > 1e3 ? 1e3 : m;
-          to[lc[t]] = Math.pow(to[lc[t]], DAMP) * Math.pow(m, 1 - DAMP);
+          to[lc[t]] = Math.pow(to[lc[t]], this.damp) * Math.pow(m, 1 - this.damp);
         }
       }
     }
@@ -428,7 +428,7 @@ const puzzles = ids.map((id) => {
   return { W, H, rows: Array.from({ length: H }, (_, y) => clue(lines[1 + y])), cols: Array.from({ length: W }, (_, x) => clue(lines[1 + H + x])) };
 });
 // Smallest first; pass 1 gives each a capped share. Pass 2 splits all that is left among the unsolved: each resumes,
-// taking turns in slices with a fresh solver of its transpose (another trajectory), until one of them solves it.
+// taking turns in slices with a fresh solver of its transpose, lighter damped (another trajectory), until one of them solves it.
 const order = ids.map((_, i) => i).sort((a, b) => puzzles[a].W * puzzles[a].H - puzzles[b].W * puzzles[b].H || a - b);
 const solvers = [], gens = [], done = [], grids = [];
 const step = (s, g, limit) => {
@@ -447,7 +447,9 @@ const pending = order.filter((i) => !done[i]);
 pending.forEach((i, n) => {
   const { W, H, rows, cols } = puzzles[i];
   const limit = WORK + (TOTAL - WORK) / (pending.length - n);
-  const t = new Solver(H, W, cols, rows), tg = t.run();
+  const t = new Solver(H, W, cols, rows);
+  t.damp = 0.1;
+  const tg = t.run();
   let tdone = 0;
   while (WORK < limit && done[i] === 0) {
     done[i] = step(solvers[i], gens[i], Math.min(limit, WORK + 50000));
