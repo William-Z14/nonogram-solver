@@ -6,7 +6,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const UNK = 0, FIL = 1, EMP = 2;
-const TOTAL = 1.8e6; // work budget for the whole set (about 20 s on an Apple M3)
+const TOTAL = 4e6; // work budget for the whole set (about 20 s on an Apple M3)
 const DAMP = 0.25, SWEEPS = 3, FRAC = 0.02, RESTART = 100, MAXCL = 20000;
 let WORK = 0;
 
@@ -15,47 +15,69 @@ let F = new Float64Array(0), G = new Float64Array(0);
 const run = new Int32Array(M), runB = new Int32Array(M), cov = new Int32Array(M), PP = new Float64Array(M);
 const wf = new Float64Array(M), fA = new Uint8Array(M), fB = new Uint8Array(M);
 
-// Shared DP: F[j*W+i] = weight of blocks 0..j-1 in [0,i), G[j*W+i] = weight of blocks j..k-1 in [i,L); a block over
-// [s,e) weighs PP[e]/PP[s]. Returns the total weight.
+// Block j can only start in [lo[j], hi[j]] (its leftmost and rightmost packings), so each table row is computed
+// only over the span it can reach: F row j on [lo[j-1]+len[j-1], hi[j]], G row j on [lo[j], hi[j]]. Outside those
+// spans the true value is 0, and the one cell just past each span that a recurrence reads is set to 0.
+const lo = new Int32Array(M), hi = new Int32Array(M), em = new Float64Array(M);
+function spans(L, clue) {
+  const k = clue.length;
+  let a = 0;
+  for (let j = 0; j < k; j++) { lo[j] = a; a += clue[j] + 1; }
+  let b = L + 1;
+  for (let j = k - 1; j >= 0; j--) { b -= clue[j] + 1; hi[j] = b; }
+  return k === 0 || hi[0] >= 0;
+}
+
+// F[j*W+i] = weight of blocks 0..j-1 in [0,i), G[j*W+i] = weight of blocks j..k-1 in [i,L); a block over [s,e)
+// weighs PP[e]/PP[s]. Fills em[c] (empty mass of each cell, line[c] not checked) and returns the total weight.
 function dp(line, L, clue) {
   const k = clue.length, W = L + 2, need = (k + 1) * W;
   if (F.length < need) { F = new Float64Array(need); G = new Float64Array(need); }
+  if (!spans(L, clue)) return 0;
   run[0] = 0;
   for (let i = 0; i < L; i++) run[i + 1] = line[i] === EMP ? 0 : run[i] + 1;
   runB[L] = 0;
   for (let i = L - 1; i >= 0; i--) runB[i] = line[i] === EMP ? 0 : runB[i + 1] + 1;
   F[0] = 1;
-  for (let i = 1; i <= L; i++) F[i] = line[i - 1] === FIL ? 0 : F[i - 1];
+  const t0 = k > 0 ? hi[0] : L;
+  for (let i = 1; i <= t0; i++) F[i] = line[i - 1] === FIL ? 0 : F[i - 1];
   for (let j = 1; j <= k; j++) {
-    const len = clue[j - 1], b = j * W, p = b - W;
-    for (let i = 0; i < len && i <= L; i++) F[b + i] = 0;
-    for (let i = len; i <= L; i++) {
+    const len = clue[j - 1], b = j * W, p = b - W, from = lo[j - 1] + len, top = j < k ? hi[j] : L;
+    F[b + from - 1] = 0;
+    for (let i = from; i <= top; i++) {
       let v = line[i - 1] === FIL ? 0 : F[b + i - 1];
       if (run[i] >= len) {
         const s = i - len;
         if (j === 1) v += F[s] * (PP[i] / PP[s]);
-        else if (s > 0 && line[s - 1] !== FIL) v += F[p + s - 1] * (PP[i] / PP[s]);
+        else if (line[s - 1] !== FIL) v += F[p + s - 1] * (PP[i] / PP[s]);
       }
       F[b + i] = v;
     }
   }
-  const kb = k * W;
+  const total = F[k * W + L];
+  if (!(total > 0)) return 0;
+  const kb = k * W, gk = k > 0 ? lo[k - 1] + clue[k - 1] : 0;
   G[kb + L] = 1;
-  for (let i = L - 1; i >= 0; i--) G[kb + i] = line[i] === FIL ? 0 : G[kb + i + 1];
+  for (let i = L - 1; i >= gk; i--) G[kb + i] = line[i] === FIL ? 0 : G[kb + i + 1];
   for (let j = k - 1; j >= 0; j--) {
-    const len = clue[j], b = j * W, n = b + W;
-    for (let i = L; i > L - len && i >= 0; i--) G[b + i] = 0;
-    for (let i = L - len; i >= 0; i--) {
+    const len = clue[j], b = j * W, n = b + W, top = hi[j];
+    G[b + top + 1] = 0;
+    for (let i = top; i >= lo[j]; i--) {
       let v = line[i] === FIL ? 0 : G[b + i + 1];
       if (runB[i] >= len) {
         const e = i + len;
         if (j === k - 1) v += G[kb + e] * (PP[e] / PP[i]);
-        else if (e < L && line[e] !== FIL) v += G[n + e + 1] * (PP[e] / PP[i]);
+        else if (line[e] !== FIL) v += G[n + e + 1] * (PP[e] / PP[i]);
       }
       G[b + i] = v;
     }
   }
-  return F[kb + L];
+  for (let c = 0; c < L; c++) em[c] = 0;
+  for (let j = 0; j <= k; j++) {
+    const from = j === 0 ? 0 : lo[j - 1] + clue[j - 1], top = Math.min(j < k ? hi[j] : L, L - 1), b = j * W;
+    for (let c = from; c <= top; c++) { const a = F[b + c]; if (a !== 0) em[c] += a * G[b + c + 1]; }
+  }
+  return total;
 }
 
 // Weighted fill mass per cell into wf (prefix-summed) and, exactly, whether a placement covers it into cov.
@@ -64,12 +86,12 @@ function fills(line, L, clue) {
   for (let i = 0; i <= L; i++) { wf[i] = 0; cov[i] = 0; }
   for (let j = 0; j < k; j++) {
     const len = clue[j], fb = j * W, nb = fb + W;
-    for (let s = 0; s + len <= L; s++) {
+    for (let s = lo[j]; s <= hi[j]; s++) {
       if (runB[s] < len) continue;
-      const left = j === 0 ? F[s] : s > 0 && line[s - 1] !== FIL ? F[fb + s - 1] : 0;
+      const left = j === 0 ? F[s] : line[s - 1] !== FIL ? F[fb + s - 1] : 0;
       if (left === 0) continue;
       const e = s + len;
-      const right = j === k - 1 ? G[kb + e] : e < L && line[e] !== FIL ? G[nb + e + 1] : 0;
+      const right = j === k - 1 ? G[kb + e] : line[e] !== FIL ? G[nb + e + 1] : 0;
       if (right === 0) continue;
       const w = left * right * (PP[e] / PP[s]);
       wf[s] += w; wf[e] -= w; cov[s]++; cov[e]--;
@@ -78,20 +100,13 @@ function fills(line, L, clue) {
   for (let i = 1; i < L; i++) { wf[i] += wf[i - 1]; cov[i] += cov[i - 1]; }
 }
 
-function emptyMass(L, k, c) {
-  const W = L + 2;
-  let v = 0;
-  for (let j = 0; j <= k; j++) { const a = F[j * W + c]; if (a !== 0) v += a * G[j * W + c + 1]; }
-  return v;
-}
-
 // Exact line solving: settled cells into out; false when no arrangement fits.
 function solveLine(line, L, clue, out) {
   for (let i = 0; i <= L; i++) PP[i] = 1;
   if (!(dp(line, L, clue) > 0)) return false;
   fills(line, L, clue);
   for (let c = 0; c < L; c++) {
-    const canE = line[c] !== FIL && emptyMass(L, clue.length, c) > 0, canF = cov[c] > 0;
+    const canE = line[c] !== FIL && em[c] > 0, canF = cov[c] > 0;
     if (!canF && !canE) return false;
     out[c] = canF && canE ? UNK : canF ? FIL : EMP;
   }
@@ -104,28 +119,27 @@ function weightedLine(line, L, clue, r, post) {
   for (let i = 0; i < L; i++) PP[i + 1] = PP[i] * (line[i] === UNK ? r[i] : 1);
   if (!(dp(line, L, clue) > 0)) return;
   fills(line, L, clue);
-  for (let c = 0; c < L; c++) if (line[c] === UNK) {
-    const e = emptyMass(L, clue.length, c);
-    post[c] = e > 0 ? Math.max(wf[c], 0) / e : 1e12;
-  }
+  for (let c = 0; c < L; c++) if (line[c] === UNK) post[c] = em[c] > 0 ? Math.max(wf[c], 0) / em[c] : 1e12;
 }
 
-// Whether any arrangement fits (forward pass only).
+// Whether any arrangement fits (forward pass only, over the same spans).
 function feasible(line, L, clue) {
   const k = clue.length;
+  if (!spans(L, clue)) return false;
   run[0] = 0;
   for (let i = 0; i < L; i++) run[i + 1] = line[i] === EMP ? 0 : run[i] + 1;
   let p = fA, c = fB;
   p[0] = 1;
-  for (let i = 1; i <= L; i++) p[i] = line[i - 1] === FIL ? 0 : p[i - 1];
+  const t0 = k > 0 ? hi[0] : L;
+  for (let i = 1; i <= t0; i++) p[i] = line[i - 1] === FIL ? 0 : p[i - 1];
   for (let j = 1; j <= k; j++) {
-    const len = clue[j - 1];
-    for (let i = 0; i < len && i <= L; i++) c[i] = 0;
-    for (let i = len; i <= L; i++) {
+    const len = clue[j - 1], from = lo[j - 1] + len, top = j < k ? hi[j] : L;
+    c[from - 1] = 0;
+    for (let i = from; i <= top; i++) {
       let ok = line[i - 1] !== FIL && c[i - 1] === 1;
       if (!ok && run[i] >= len) {
         const s = i - len;
-        ok = j === 1 ? p[s] === 1 : s > 0 && line[s - 1] !== FIL && p[s - 1] === 1;
+        ok = j === 1 ? p[s] === 1 : line[s - 1] !== FIL && p[s - 1] === 1;
       }
       c[i] = ok ? 1 : 0;
     }
@@ -413,23 +427,41 @@ const puzzles = ids.map((id) => {
   const clue = (l) => (!l || l.trim() === '0' || l.trim() === '' ? [] : l.trim().split(/\s+/).map(Number));
   return { W, H, rows: Array.from({ length: H }, (_, y) => clue(lines[1 + y])), cols: Array.from({ length: W }, (_, x) => clue(lines[1 + H + x])) };
 });
-// Smallest first; pass 1 gives each a capped share, pass 2 splits all that is left among the unsolved, resumed.
+// Smallest first; pass 1 gives each a capped share. Pass 2 splits all that is left among the unsolved: each resumes,
+// taking turns in slices with a fresh solver of its transpose (another trajectory), until one of them solves it.
 const order = ids.map((_, i) => i).sort((a, b) => puzzles[a].W * puzzles[a].H - puzzles[b].W * puzzles[b].H || a - b);
-const solvers = [], gens = [], done = [];
-const step = (i, limit) => {
-  solvers[i].limit = limit;
-  done[i] = gens[i].next().done ? 1 : 0;
+const solvers = [], gens = [], done = [], grids = [];
+const step = (s, g, limit) => {
+  s.limit = limit;
+  const r = g.next();
+  return r.done ? (r.value ? 1 : -1) : 0;
 };
 for (const i of order) {
   const p = puzzles[i];
   solvers[i] = new Solver(p.W, p.H, p.rows, p.cols);
   gens[i] = solvers[i].run();
-  step(i, WORK + TOTAL / 12);
+  done[i] = step(solvers[i], gens[i], WORK + TOTAL / 12);
+  grids[i] = solvers[i].grid;
 }
 const pending = order.filter((i) => !done[i]);
-pending.forEach((i, n) => step(i, WORK + (TOTAL - WORK) / (pending.length - n)));
+pending.forEach((i, n) => {
+  const { W, H, rows, cols } = puzzles[i];
+  const limit = WORK + (TOTAL - WORK) / (pending.length - n);
+  const t = new Solver(H, W, cols, rows), tg = t.run();
+  let tdone = 0;
+  while (WORK < limit && done[i] === 0) {
+    done[i] = step(solvers[i], gens[i], Math.min(limit, WORK + 50000));
+    if (done[i] || tdone || WORK >= limit) break;
+    tdone = step(t, tg, Math.min(limit, WORK + 50000));
+    if (tdone === 1) {
+      done[i] = 1;
+      grids[i] = new Int8Array(W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) grids[i][y * W + x] = t.grid[x * H + y];
+    }
+  }
+});
 for (const i of order) {
-  const { W, H } = puzzles[i], g = solvers[i].grid;
+  const { W, H } = puzzles[i], g = grids[i];
   const rows = [];
   for (let y = 0; y < H; y++) { let r = ''; for (let x = 0; x < W; x++) r += g[y * W + x] === FIL ? '#' : '.'; rows.push(r); }
   mkdirSync(join(O, ids[i]), { recursive: true });
